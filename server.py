@@ -1,24 +1,46 @@
-# server.py (최종: API 거절 시 자동 시뮬레이션 전환 버전)
+"""Image analysis and glucose inference with explicit failures and private inputs."""
+import io
+import json
+import logging
+import math
+import os
+import warnings
+from typing import List, Literal, Optional
+from urllib.parse import urlsplit
+
+import requests
 import torch
 import torch.nn as nn
-import math
 import uvicorn
-import requests
-import numpy as np
-import io
-import os
-import random
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List, Optional
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, confloat, conlist
+from PIL import Image, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
 
-# ==========================================
-# 1. 설정
-# ==========================================
-# ★ 여기에 아까 복사한 키를 넣으세요 (없어도 작동은 합니다)
-LOGMEAL_API_KEY = "Y06b66eadf412a9e5028eed3b6aae8be11fab2d25" 
+logger = logging.getLogger(__name__)
+LOGMEAL_API_KEY = os.environ.get("LOGMEAL_API_KEY", "").strip()
+if not LOGMEAL_API_KEY:
+    raise RuntimeError("LOGMEAL_API_KEY must be supplied through the environment")
 LOGMEAL_URL = "https://api.logmeal.es/v2/image/segmentation/complete"
+CORS_ORIGINS = json.loads(os.environ.get("CORS_ORIGINS", "[]"))
+if not isinstance(CORS_ORIGINS, list):
+    raise RuntimeError("CORS_ORIGINS must be a JSON list")
+for origin in CORS_ORIGINS:
+    if not isinstance(origin, str):
+        raise RuntimeError("CORS origins must be strings")
+    parsed = urlsplit(origin)
+    if (parsed.scheme not in ("http", "https") or not parsed.netloc
+            or parsed.username or parsed.password or parsed.path
+            or parsed.query or parsed.fragment or "*" in origin):
+        raise RuntimeError("CORS origins must be explicit scheme/host/port values")
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_REQUEST_BYTES = MAX_IMAGE_BYTES + 64 * 1024
+MAX_RESPONSE_BYTES = 1024 * 1024
+Image.MAX_IMAGE_PIXELS = 20_000_000
 
 # 임시 스케일링 값 (혈당 0 안 나오게 방지)
 FEAT_MEAN = [140.0, 80.0, 50.0, 1.5, 600.0, 70.0, 25.0, 20.0, 600.0, 70.0, 25.0, 20.0]
@@ -67,129 +89,201 @@ class CGMTransformer(nn.Module):
         out = torch.cat([h_last, static_feat], dim=1)
         return self.final_fc(out).squeeze(-1)
 
-# ==========================================
-# 3. 서버 초기화
-# ==========================================
+
+class BodySizeLimit:
+    """Limit streamed requests before multipart parsing or JSON validation."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        original_send = send
+
+        async def private_send(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = list(message.get("headers", [])) + [
+                    (b"cache-control", b"no-store"),
+                    (b"x-content-type-options", b"nosniff"),
+                ]
+            await original_send(message)
+
+        send = private_send
+        chunks = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > MAX_REQUEST_BYTES:
+                response = JSONResponse(status_code=413, content={"detail": "Request too large"})
+                return await response(scope, receive, send)
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
 app = FastAPI()
+app.add_middleware(BodySizeLimit)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["POST"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-device = torch.device('cpu')
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    # Do not echo health data, uploaded contents or validation input to clients.
+    return JSONResponse(status_code=422, content={"detail": "Invalid request"})
+
+
+device = torch.device("cpu")
 model = CGMTransformer(feature_dim=FEATURE_DIM, static_dim=STATIC_DIM)
-
+model_ready = False
+model_path = os.path.join(os.path.dirname(__file__), "cgm_model.pt")
 try:
-    if os.path.exists("cgm_model.pt"):
-        model.load_state_dict(torch.load("cgm_model.pt", map_location=device))
+    if os.path.isfile(model_path):
+        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
         model.eval()
-        print("✅ 혈당 모델 로드 성공!")
+        model_ready = True
     else:
-        print("⚠️ cgm_model.pt 파일 없음")
-except Exception as e:
-    print(f"⚠️ 모델 로드 에러: {e}")
+        logger.warning("Prediction model unavailable")
+except Exception:
+    logger.error("Prediction model could not be loaded")
 
-# ==========================================
-# 4. 핵심 기능 구현
-# ==========================================
 
-# ★ 랜덤 음식 생성기 (API 막혔을 때 구원투수)
-def get_random_food_data():
-    menu = [
-        {"name": "Pepperoni Pizza", "kcal": 600, "c": 70, "p": 25, "f": 25},
-        {"name": "Caesar Salad", "kcal": 250, "c": 15, "p": 10, "f": 18},
-        {"name": "Grilled Steak", "kcal": 700, "c": 5, "p": 60, "f": 45},
-        {"name": "Tomato Pasta", "kcal": 450, "c": 80, "p": 15, "f": 10},
-        {"name": "Cheeseburger", "kcal": 550, "c": 50, "p": 30, "f": 28},
-        {"name": "Bibimbap", "kcal": 650, "c": 90, "p": 25, "f": 15},
-    ]
-    pick = random.choice(menu)
-    print(f"🔄 API 불가 -> 시뮬레이션 데이터 사용: {pick['name']}")
-    return {
-        "food_name": pick['name'],
-        "meal_calories": float(pick['kcal']),
-        "carbs": float(pick['c']),
-        "protein": float(pick['p']),
-        "fat": float(pick['f']),
-    }
+def clean_image(content: bytes) -> bytes:
+    """Decode and re-encode pixels only; exclude filename, EXIF and other metadata."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(content)) as image:
+                if image.format not in ("JPEG", "PNG"):
+                    raise HTTPException(415, "Only JPEG and PNG images are supported")
+                if getattr(image, "n_frames", 1) != 1:
+                    raise HTTPException(422, "Animated images are not supported")
+                image.load()
+                pixels = image.convert("RGB")
+                clean = Image.new("RGB", pixels.size)
+                clean.paste(pixels)
+                output = io.BytesIO()
+                clean.save(output, format="JPEG", quality=90)
+                result = output.getvalue()
+                if len(result) > MAX_IMAGE_BYTES:
+                    raise HTTPException(413, "Re-encoded image too large")
+                return result
+    except (UnidentifiedImageError, OSError, ValueError,
+            Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise HTTPException(422, "Invalid image") from None
+
+
+def fetch_analysis(content: bytes):
+    try:
+        with requests.post(
+            LOGMEAL_URL,
+            headers={"Authorization": f"Bearer {LOGMEAL_API_KEY}"},
+            files={"image": ("image.jpg", content, "image/jpeg")},
+            timeout=(3.05, 15),
+            allow_redirects=False,
+            stream=True,
+        ) as response:
+            if response.status_code != 200:
+                logger.warning("Image provider rejected request: status=%s", response.status_code)
+                raise HTTPException(503, "Image analysis is temporarily unavailable")
+            data_bytes = bytearray()
+            for chunk in response.iter_content(chunk_size=16384):
+                data_bytes.extend(chunk)
+                if len(data_bytes) > MAX_RESPONSE_BYTES:
+                    raise HTTPException(502, "Invalid image analysis response")
+            data = json.loads(data_bytes)
+    except requests.Timeout:
+        raise HTTPException(504, "Image analysis timed out") from None
+    except requests.RequestException:
+        raise HTTPException(503, "Image analysis is temporarily unavailable") from None
+    except (ValueError, UnicodeError):
+        raise HTTPException(502, "Invalid image analysis response") from None
+
+    try:
+        name = data["segmentation_results"][0]["recognition_results"][0]["name"]
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            raise ValueError()
+        nutrition = data["nutritional_info"]
+
+        def nutrient(key):
+            value = nutrition[key]
+            if isinstance(value, dict):
+                value = value["total_g"] if "total_g" in value else value["kcal"]
+            if isinstance(value, bool):
+                raise ValueError()
+            value = float(value)
+            if not math.isfinite(value) or not 0 <= value <= 100000:
+                raise ValueError()
+            return value
+
+        return {
+            "food_name": name,
+            "meal_calories": nutrient("calories" if "calories" in nutrition else "energy"),
+            "carbs": nutrient("carbs"),
+            "protein": nutrient("protein"),
+            "fat": nutrient("fat"),
+        }
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError):
+        # Missing nutrition must never be replaced with invented values.
+        raise HTTPException(502, "Image analysis returned incomplete nutrition") from None
+
 
 @app.post("/analyze_image")
 async def analyze_image(file: UploadFile = File(...)):
-    # 키 없으면 바로 시뮬레이션
-    if not LOGMEAL_API_KEY or LOGMEAL_API_KEY == "YOUR_API_KEY_HERE":
-        return get_random_food_data()
-
     try:
-        content = await file.read()
-        headers = {"Authorization": f"Bearer {LOGMEAL_API_KEY}"}
-        files = {'image': (file.filename, io.BytesIO(content), file.content_type)}
-        
-        print("▶ LogMeal API 요청 시도...")
-        resp = requests.post(LOGMEAL_URL, headers=headers, files=files)
-        
-        # ★★★ [핵심] API가 돈 내라고 거절하면(401, 403) 바로 시뮬레이션 전환
-        if resp.status_code != 200:
-            print(f"⛔ LogMeal 거절 ({resp.status_code}): 유료 플랜 필요함.")
-            return get_random_food_data()
+        content = await file.read(MAX_IMAGE_BYTES + 1)
+        if len(content) > MAX_IMAGE_BYTES:
+            raise HTTPException(413, "Image too large")
+        if not content:
+            raise HTTPException(422, "Empty image")
+        cleaned = await run_in_threadpool(clean_image, content)
+        return await run_in_threadpool(fetch_analysis, cleaned)
+    finally:
+        await file.close()
 
-        data = resp.json()
-        
-        # 데이터 파싱 시도
-        try:
-            food_name = "음식"
-            if 'segmentation_results' in data and len(data['segmentation_results']) > 0:
-                 if 'recognition_results' in data['segmentation_results'][0]:
-                     food_name = data['segmentation_results'][0]['recognition_results'][0]['name']
 
-            nutrition = data.get("nutritional_info", {})
-            
-            def get_val(d, k):
-                v = d.get(k, 0.0)
-                if isinstance(v, dict): return float(v.get('total_g', v.get('kcal', 0.0)))
-                return float(v)
+NonNegative = confloat(ge=0, le=100000, allow_inf_nan=False)
+Glucose = confloat(gt=0, le=1000, allow_inf_nan=False)
 
-            kcal = get_val(nutrition, "calories")
-            if kcal == 0: kcal = get_val(nutrition, "energy")
-            
-            # 만약 API가 응답은 했는데 영양소가 0이면? -> 시뮬레이션 전환
-            if kcal == 0:
-                print("⚠️ 영양소 정보 없음 -> 시뮬레이션 전환")
-                return get_random_food_data()
 
-            carbs = get_val(nutrition, "carbs")
-            protein = get_val(nutrition, "protein")
-            fat = get_val(nutrition, "fat")
-
-            return {
-                "food_name": food_name,
-                "meal_calories": kcal, "carbs": carbs, "protein": protein, "fat": fat
-            }
-        except:
-            return get_random_food_data()
-
-    except Exception as e:
-        print(f"❌ 에러 발생: {e}")
-        return get_random_food_data()
-
-# 혈당 예측 엔드포인트
 class NutritionInfo(BaseModel):
-    meal_calories: float = 0.0
-    carbs: float = 0.0
-    protein: float = 0.0
-    fat: float = 0.0
+    meal_calories: NonNegative = 0.0
+    carbs: NonNegative = 0.0
+    protein: NonNegative = 0.0
+    fat: NonNegative = 0.0
+
 
 class PredictionRequest(BaseModel):
-    glucose_history: List[float]
-    age: float
-    bmi: float
-    gender: str
+    glucose_history: conlist(Glucose, min_length=1, max_length=SEQ_LEN)
+    age: float = Field(ge=0, le=130, allow_inf_nan=False)
+    bmi: float = Field(gt=0, le=150, allow_inf_nan=False)
+    gender: Literal["F", "M"]
     nutrition: Optional[NutritionInfo] = None
+
 
 @app.post("/predict")
 def predict(data: PredictionRequest):
+    if not model_ready:
+        raise HTTPException(503, "Prediction model unavailable")
     try:
         input_seq = []
         glucose_data = data.glucose_history[-SEQ_LEN:]
@@ -225,12 +319,15 @@ def predict(data: PredictionRequest):
             pred_scaled = output.item()
         
         pred_real = (pred_scaled * FEAT_STD[0]) + FEAT_MEAN[0]
+        if not math.isfinite(pred_real):
+            raise ValueError("Non-finite prediction")
         return {"result": pred_real}
 
-    except Exception as e:
-        print("Prediction Error:", e)
-        # 에러 나도 0 대신 평균값 리턴 (앱 보호)
-        return {"result": 140.0}
+
+    except Exception:
+        logger.error("Prediction failed")
+        raise HTTPException(503, "Prediction unavailable") from None
+
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=8000)
